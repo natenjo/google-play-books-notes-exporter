@@ -20,6 +20,8 @@ import xml.etree.ElementTree as ET
 from datetime import datetime
 
 PACKAGE = 'com.google.android.apps.books'
+NOTES_TAB_LABELS = {'notes', 'notizen'}
+PAGE_LABEL = re.compile(r'(?:auf\s+)?(?:Seite|Page)\s+\d+(?:\s*[-–]\s*\d+)?', re.IGNORECASE)
 
 
 def find(root, suffix):
@@ -40,29 +42,95 @@ def bounds(node):
     return values
 
 
+def visible_text_nodes(node):
+    """Read text controls from this app, excluding zero-sized offscreen nodes."""
+    return [child for child in node.iter('node')
+            if child.get('package') == PACKAGE and child.get('text')
+            and bounds(child)[2] > bounds(child)[0] and bounds(child)[3] > bounds(child)[1]]
+
+
+def compose_notes_view(root):
+    """Identify the new ID-less Compose Notes screen using positive UI evidence.
+
+    Play Books 2026.10.30.1 replaced named Android views with Compose nodes.
+    Require a selected Notes/Notizen tab, a book title above it, and an app-owned
+    vertical scroller containing clickable annotation rows below the tab. Do not
+    treat any arbitrary scrollable screen as a notes list. Nested outer scrollers
+    are common: choose the one whose DIRECT children are the annotation rows.
+    """
+    app_nodes = [node for node in root.iter('node') if node.get('package') == PACKAGE]
+    if not any(node.get('class') == 'androidx.compose.ui.platform.ComposeView' for node in app_nodes):
+        raise ValueError('Play Books Notes list is not visible. Open Contents > Notes first.')
+    tabs = [node for node in app_nodes if node.get('selected') == 'true'
+            and any(child.get('text', '').strip().casefold() in NOTES_TAB_LABELS
+                    for child in visible_text_nodes(node))]
+    if not tabs:
+        raise ValueError('Play Books Notes list is not visible. Open Contents > Notes first.')
+    tab = min(tabs, key=lambda node: bounds(node)[1])
+    tab_top, tab_bottom = bounds(tab)[1], bounds(tab)[3]
+    titles = list(dict.fromkeys(node.get('text') for node in visible_text_nodes(root)
+                               if bounds(node)[3] <= tab_top))
+    if len(titles) != 1:
+        raise ValueError('Cannot identify the book title above the Notes tab; stopping before scrolling.')
+    candidates = [node for node in app_nodes if node.get('scrollable') == 'true'
+                  and bounds(node)[1] >= tab_bottom
+                  and any(row.get('clickable') == 'true' and visible_text_nodes(row) for row in node)]
+    if len(candidates) != 1:
+        raise ValueError('Cannot identify one annotation list on the Compose Notes screen; stopping before scrolling.')
+    return titles[0], candidates[0]
+
+
+def compose_row_fields(row):
+    """Map an ID-less annotation row to the same fields as the older UI.
+
+    A page label anchors the layout: chapter before it, selected text after it,
+    then any personal note. A clipped edge row may lack that anchor. Preserve its
+    text as unidentified instead of guessing that a chapter/comment is a quote.
+    Overlapping scrolls allow the complete row to be captured on another screen.
+    """
+    texts = [node.get('text') for node in visible_text_nodes(row)]
+    page_index = next((i for i, text in enumerate(texts) if PAGE_LABEL.fullmatch(text.strip())), None)
+    if page_index is None:
+        return {'unidentified': texts} if texts else {}
+    fields = {'subtitle_1': [texts[page_index]]}
+    if page_index:
+        fields['title'] = texts[:page_index]
+    after_page = texts[page_index + 1:]
+    if after_page:
+        fields['snippet'] = [after_page[0]]
+    if len(after_page) > 1:
+        fields['note'] = after_page[1:]
+    return fields
+
+
 def parse(path):
     """Read one saved screen: book title, list element, rows, screen signature.
 
-    A dump is a tree of UI controls. Each direct child of notes_list_view is
-    one annotation row; its descendants contain chapter, location and text.
+    Supports both the older named Android views and the newer ID-less Compose
+    Notes screen. Each direct child of the identified list is an annotation row.
     Keep every text field as well as the familiar fields so unknown controls
     are preserved rather than silently discarded.
     """
     root = ET.parse(path).getroot()
     listing = find(root, 'notes_list_view')
-    if listing is None or listing.get('package') != PACKAGE:
-        raise ValueError('Play Books Notes list is not visible. Open Contents > Notes first.')
-    # The book title is displayed in the toolbar above the Notes list.
-    toolbar = find(root, 'toolbar')
-    title = next((n.get('text') for n in toolbar.iter('node') if n.get('text')), '') if toolbar is not None else ''
+    compose = listing is None
+    if compose:
+        title, listing = compose_notes_view(root)
+    else:
+        if listing.get('package') != PACKAGE:
+            raise ValueError('Play Books Notes list is not visible. Open Contents > Notes first.')
+        # Older versions display the book title in the named toolbar.
+        toolbar = find(root, 'toolbar')
+        title = next((n.get('text') for n in toolbar.iter('node') if n.get('text')), '') if toolbar is not None else ''
     rows = []
     for row in listing:
-        fields = {}
-        for node in row.iter('node'):
-            text = node.get('text', '')
-            if text:
-                # Multiple controls may have the same ID: retain all their text.
-                fields.setdefault(node.get('resource-id', '').split('/')[-1] or 'unidentified', []).append(text)
+        fields = compose_row_fields(row) if compose else {}
+        if not compose:
+            for node in row.iter('node'):
+                text = node.get('text', '')
+                if text:
+                    # Multiple controls may have the same ID: retain all their text.
+                    fields.setdefault(node.get('resource-id', '').split('/')[-1] or 'unidentified', []).append(text)
         if not fields:
             continue
         # 'snippet' is the app's resource ID for the annotation text control;

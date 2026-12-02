@@ -33,6 +33,23 @@ python .\backup_playbooks.py --adb C:\adb\adb.exe --output E:\downloads\boox\bac
 
 The script captures XML, immediately pulls it to the PC, then slowly swipes upward inside the Notes list. Coordinates come from the actual XML, not a fixed screen resolution. 
 
+Both the older Android view layout and the newer Compose Notes interface
+(observed in Play Books 2026.10.30.1) are supported. The Compose interface no
+longer exposes the old `notes_list_view` resource ID. It is recognized using
+the selected **Notes / Notizen** tab, the book title above it and the annotation
+list below it. Compose detection currently supports English and German labels.
+The script still stops if it cannot identify that screen unambiguously.
+
+For Compose rows, the page label anchors the chapter, selected passage and
+personal note. Text in clipped edge rows without a page label is retained under
+`fields.unidentified` instead of being guessed as a highlight or comment.
+Overlapping scrolling captures the full row when it comes into view.
+
+If an older script reports "Play Books Notes list is not visible" while you are
+already on that tab, update the script: an app UI update may have changed the
+dump structure. Previously saved XML can also be exported offline with the
+updated parser using `--import-xml` (see below).
+
 Each run creates a separate timestamped folder containing raw XML, readable annotations.md, Excel-friendly annotations.csv, annotations.json, all ungrouped observations.json, and run.json with the stop reason. 
 
 It starts at the CURRENT scroll position, not automatically at the beginning. Three unchanged captures following swipes indicate no detected movement, not proof of completeness. Verify the first and last captured entries. Default maximum is 500 screens; reaching that limit is recorded in run.json.
